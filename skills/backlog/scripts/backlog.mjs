@@ -177,6 +177,57 @@ function makeContext(cwd) {
 }
 
 // ---------------------------------------------------------------------------
+// Cross-process lock. Agents run the CLI in parallel (crew implementers, several terminals);
+// every command that reads the issues and then writes them runs inside this lock, so two
+// processes never pick the same id or claim the same issue. The lock is a file created with
+// O_EXCL holding the owner's pid; a lock whose pid is gone, or older than LOCK_STALE_MS, is stale.
+
+const LOCK_WAIT_MS = Number(process.env.BACKLOG_LOCK_WAIT_MS) || 30000;
+const LOCK_STALE_MS = 120000;
+const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
+function lockHolder(file) {
+  try {
+    const st = fs.statSync(file);
+    const pid = Number.parseInt(fs.readFileSync(file, 'utf8'), 10);
+    const stale = (pid > 0 && !pidAlive(pid)) || Date.now() - st.mtimeMs > LOCK_STALE_MS;
+    return { pid: pid > 0 ? pid : null, stale };
+  } catch {
+    return null; // released between our attempt and the read
+  }
+}
+
+function withLock(ctx, fn) {
+  fs.mkdirSync(ctx.dir, { recursive: true });
+  const file = path.join(ctx.dir, '.lock');
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      fs.writeFileSync(file, `${process.pid}\n`, { flag: 'wx' });
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+    }
+    const holder = lockHolder(file);
+    if (holder?.stale) { try { fs.unlinkSync(file); } catch {} continue; }
+    if (Date.now() > deadline) {
+      throw new UserError(`${ctx.rel(file)} is held by another backlog process${holder?.pid ? ` (pid ${holder.pid})` : ''}; if none is running, delete the file`);
+    }
+    sleepMs(10 + Math.floor(Math.random() * 30));
+  }
+  try {
+    return fn();
+  } finally {
+    // Only remove our own lock: if it was judged stale and taken over, leave the new holder's.
+    try { if (Number.parseInt(fs.readFileSync(file, 'utf8'), 10) === process.pid) fs.unlinkSync(file); } catch {}
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Frontmatter: tiny YAML subset (key: value, quoted strings, inline and block arrays,
 // empty values, comments). Serialising preserves key order and unknown keys.
 
@@ -1016,6 +1067,14 @@ function cmdDone(ctx, args) {
     }
     verified = ctx.cfg.verify;
   }
+  // verify can take minutes: it runs outside the lock, and the write re-reads the issue inside it.
+  withLock(ctx, () => closeIssue(ctx, args, { id: issue.fm.id, unchecked, outcome, owner, skipVerify, verified }));
+}
+
+function closeIssue(ctx, args, { id, unchecked, outcome, owner, skipVerify, verified }) {
+  const store = loadIssues(ctx);
+  const issue = getIssue(ctx, store, id);
+  if (issue.fm.status === 'done') throw new UserError(`${issue.fm.id} is already done`);
   issue.body = setSection(issue.body, 'Outcome', outcome);
   if (unchecked.length) appendLog(issue, owner, `done --force with ${unchecked.length} unchecked acceptance criteria`);
   if (verified) appendLog(issue, owner, `verify passed: ${verified}`);
@@ -1316,6 +1375,7 @@ const COMMANDS = {
     opts: ['kind', 'priority', 'area', 'parent', 'depends-on', 'due', 'estimate', 'tags', 'status', 'owner', 'context', 'criteria'],
     flags: [],
     run: cmdNew,
+    locked: true,
   },
   list: {
     usage: 'list [--status s,s] [--priority p] [--area a] [--kind k] [--parent ID] [--owner o] [--tag t] [--due-before D] [--sort priority|created|updated|due] [--all] [--json]',
@@ -1325,21 +1385,21 @@ const COMMANDS = {
     run: cmdList,
   },
   show: { usage: 'show <ID> [--brief] [--json]', desc: 'print an issue; --brief = frontmatter, criteria, last 3 log lines', opts: [], flags: ['brief', 'json'], run: cmdShow },
-  set: { usage: 'set <ID> key=value [key=value...] [--owner o] [--force]', desc: 'update frontmatter with validation (tags+=x, tags-=x, depends_on=A,B)', opts: ['owner'], flags: ['force'], run: cmdSet },
-  start: { usage: 'start <ID> --owner <name> [--branch b] [--force]', desc: 'claim: status=in-progress, owner, progress file, log line', opts: ['owner', 'branch'], flags: ['force'], run: cmdStart },
-  log: { usage: 'log <ID> "<message>" [--owner name]', desc: 'append a timestamped line to ## Log', opts: ['owner'], flags: [], run: cmdLog },
-  block: { usage: 'block <ID> "<reason>" [--owner name] [--learning "<title>"]', desc: 'status=blocked and log the reason', opts: ['owner', 'learning'], flags: [], run: cmdBlock },
-  unblock: { usage: 'unblock <ID> [--force]', desc: 'blocked -> in-progress (if owner set) or todo', opts: ['owner'], flags: ['force'], run: cmdUnblock },
+  set: { usage: 'set <ID> key=value [key=value...] [--owner o] [--force]', desc: 'update frontmatter with validation (tags+=x, tags-=x, depends_on=A,B)', opts: ['owner'], flags: ['force'], run: cmdSet, locked: true },
+  start: { usage: 'start <ID> --owner <name> [--branch b] [--force]', desc: 'claim: status=in-progress, owner, progress file, log line', opts: ['owner', 'branch'], flags: ['force'], run: cmdStart, locked: true },
+  log: { usage: 'log <ID> "<message>" [--owner name]', desc: 'append a timestamped line to ## Log', opts: ['owner'], flags: [], run: cmdLog, locked: true },
+  block: { usage: 'block <ID> "<reason>" [--owner name] [--learning "<title>"]', desc: 'status=blocked and log the reason', opts: ['owner', 'learning'], flags: [], run: cmdBlock, locked: true },
+  unblock: { usage: 'unblock <ID> [--force]', desc: 'blocked -> in-progress (if owner set) or todo', opts: ['owner'], flags: ['force'], run: cmdUnblock, locked: true },
   done: { usage: 'done <ID> [--outcome "..."] [--no-verify] [--force] [--learning "<title>"] [--decision "<title>"]', desc: 'close: requires ticked criteria, a non-empty Outcome and, when backlog.json sets verify, a green verify run', opts: ['outcome', 'owner', 'learning', 'decision'], flags: ['force', 'no-verify'], run: cmdDone },
-  learn: { usage: 'learn <ID> "<title>" [--decision] [--description "..."] [--read-when "..."]', desc: 'file a docmap learning (or decision) for an issue and link it in the Log', opts: ['description', 'read-when', 'owner'], flags: ['decision'], run: cmdLearn },
+  learn: { usage: 'learn <ID> "<title>" [--decision] [--description "..."] [--read-when "..."]', desc: 'file a docmap learning (or decision) for an issue and link it in the Log', opts: ['description', 'read-when', 'owner'], flags: ['decision'], run: cmdLearn, locked: true },
   retro: { usage: 'retro [--days N] [--json [--learnings]]', desc: 'closed issues with friction and no learning yet; learnings with no enforcement check', opts: ['days'], flags: ['json', 'learnings'], run: cmdRetro },
-  cancel: { usage: 'cancel <ID> "<reason>"', desc: 'status=cancelled with a logged reason', opts: ['owner'], flags: [], run: cmdCancel },
-  next: { usage: 'next [--area a] [--owner o] [--claim] [--branch b] [--json]', desc: 'pick the best todo issue; exit 3 = nothing to do, 4 = owner is blocked', opts: ['area', 'owner', 'branch'], flags: ['claim', 'json'], run: cmdNext },
-  tick: { usage: 'tick <ID> <n|all> [n...]', desc: 'mark acceptance criteria as done (1-based)', opts: [], flags: [], run: cmdTick },
+  cancel: { usage: 'cancel <ID> "<reason>"', desc: 'status=cancelled with a logged reason', opts: ['owner'], flags: [], run: cmdCancel, locked: true },
+  next: { usage: 'next [--area a] [--owner o] [--claim] [--branch b] [--json]', desc: 'pick the best todo issue; exit 3 = nothing to do, 4 = owner is blocked', opts: ['area', 'owner', 'branch'], flags: ['claim', 'json'], run: cmdNext, locked: (args) => Boolean(args.claim) },
+  tick: { usage: 'tick <ID> <n|all> [n...]', desc: 'mark acceptance criteria as done (1-based)', opts: [], flags: [], run: cmdTick, locked: true },
   board: { usage: 'board', desc: 'status counts, in-progress, blocked, overdue, top 5 todo', opts: [], flags: [], run: cmdBoard },
   stale: { usage: 'stale', desc: 'in-progress/blocked issues not updated within staleDays', opts: [], flags: [], run: cmdStale },
-  index: { usage: 'index', desc: 'regenerate backlog/INDEX.md', opts: [], flags: [], run: cmdIndex },
-  check: { usage: 'check [--fix]', desc: 'validate every issue and the INDEX; exit 1 on errors', opts: [], flags: ['fix'], run: cmdCheck },
+  index: { usage: 'index', desc: 'regenerate backlog/INDEX.md', opts: [], flags: [], run: cmdIndex, locked: true },
+  check: { usage: 'check [--fix]', desc: 'validate every issue and the INDEX; exit 1 on errors', opts: [], flags: ['fix'], run: cmdCheck, locked: (args) => Boolean(args.fix) },
 };
 
 function parseArgs(argv, spec, cmd) {
@@ -1380,7 +1440,8 @@ function main(argv) {
   if (rest.includes('--help') || rest.includes('-h')) { printHelp(cmd); return 0; }
   const args = parseArgs(rest, spec, cmd);
   const ctx = makeContext(process.cwd());
-  return spec.run(ctx, args) ?? 0;
+  const locked = typeof spec.locked === 'function' ? spec.locked(args) : spec.locked;
+  return (locked ? withLock(ctx, () => spec.run(ctx, args)) : spec.run(ctx, args)) ?? 0;
 }
 
 try {
