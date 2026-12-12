@@ -177,6 +177,57 @@ function makeContext(cwd) {
 }
 
 // ---------------------------------------------------------------------------
+// Cross-process lock. Agents run the CLI in parallel (crew implementers, several terminals);
+// every command that reads the issues and then writes them runs inside this lock, so two
+// processes never pick the same id or claim the same issue. The lock is a file created with
+// O_EXCL holding the owner's pid; a lock whose pid is gone, or older than LOCK_STALE_MS, is stale.
+
+const LOCK_WAIT_MS = Number(process.env.BACKLOG_LOCK_WAIT_MS) || 30000;
+const LOCK_STALE_MS = 120000;
+const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
+function lockHolder(file) {
+  try {
+    const st = fs.statSync(file);
+    const pid = Number.parseInt(fs.readFileSync(file, 'utf8'), 10);
+    const stale = (pid > 0 && !pidAlive(pid)) || Date.now() - st.mtimeMs > LOCK_STALE_MS;
+    return { pid: pid > 0 ? pid : null, stale };
+  } catch {
+    return null; // released between our attempt and the read
+  }
+}
+
+function withLock(ctx, fn) {
+  fs.mkdirSync(ctx.dir, { recursive: true });
+  const file = path.join(ctx.dir, '.lock');
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      fs.writeFileSync(file, `${process.pid}\n`, { flag: 'wx' });
+      break;
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+    }
+    const holder = lockHolder(file);
+    if (holder?.stale) { try { fs.unlinkSync(file); } catch {} continue; }
+    if (Date.now() > deadline) {
+      throw new UserError(`${ctx.rel(file)} is held by another backlog process${holder?.pid ? ` (pid ${holder.pid})` : ''}; if none is running, delete the file`);
+    }
+    sleepMs(10 + Math.floor(Math.random() * 30));
+  }
+  try {
+    return fn();
+  } finally {
+    // Only remove our own lock: if it was judged stale and taken over, leave the new holder's.
+    try { if (Number.parseInt(fs.readFileSync(file, 'utf8'), 10) === process.pid) fs.unlinkSync(file); } catch {}
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Frontmatter: tiny YAML subset (key: value, quoted strings, inline and block arrays,
 // empty values, comments). Serialising preserves key order and unknown keys.
 
@@ -1316,6 +1367,7 @@ const COMMANDS = {
     opts: ['kind', 'priority', 'area', 'parent', 'depends-on', 'due', 'estimate', 'tags', 'status', 'owner', 'context', 'criteria'],
     flags: [],
     run: cmdNew,
+    locked: true,
   },
   list: {
     usage: 'list [--status s,s] [--priority p] [--area a] [--kind k] [--parent ID] [--owner o] [--tag t] [--due-before D] [--sort priority|created|updated|due] [--all] [--json]',
@@ -1380,7 +1432,8 @@ function main(argv) {
   if (rest.includes('--help') || rest.includes('-h')) { printHelp(cmd); return 0; }
   const args = parseArgs(rest, spec, cmd);
   const ctx = makeContext(process.cwd());
-  return spec.run(ctx, args) ?? 0;
+  const locked = typeof spec.locked === 'function' ? spec.locked(args) : spec.locked;
+  return (locked ? withLock(ctx, () => spec.run(ctx, args)) : spec.run(ctx, args)) ?? 0;
 }
 
 try {

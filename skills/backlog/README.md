@@ -155,6 +155,12 @@ forward-slash, relative to the project root. Errors are printed as `backlog: <me
 Exit codes: 0 ok, 1 error, 2 usage error or unknown command, 3 nothing to do (`next`),
 4 the owner has a blocked issue (`next`).
 
+Several agents can run the CLI at the same time on one checkout. Commands that read the issues
+and then write them run under a lock file, `<dir>/.lock` (created exclusively, holding the pid),
+so parallel `new` never reuses an id. A lock whose process is gone, or older than two minutes, is
+taken over; a live one is waited for up to 30 s (`BACKLOG_LOCK_WAIT_MS`), then the command fails
+naming the pid. The lock only covers one checkout: two branches still allocate ids separately.
+
 | Command | What it does |
 | --- | --- |
 | `new "<title>" [--kind k] [--priority P] [--area a] [--parent ID] [--depends-on ID,ID] [--due D] [--estimate S] [--tags a,b] [--status s] [--owner o] [--context "..."] [--criteria "a\|b\|c"]` | Create an issue with the next free id and a slugified filename (ASCII, diacritics stripped), validate every field, regenerate INDEX, print `created <id> <path>`. Defaults: kind feature, P2, todo. |

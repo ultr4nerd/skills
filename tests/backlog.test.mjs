@@ -1,7 +1,7 @@
 // Run: node --test scripts/backlog.test.mjs
 import { test, describe, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -755,5 +755,45 @@ describe('branchPattern', () => {
     const r = ok(['check'], { env: { BACKLOG_BRANCH: '', PATH: '/nonexistent' } });
     assert.doesNotMatch(r.out + r.err, /branch/);
     ok(['check'], noBranch);
+  });
+});
+
+// Several agents run the CLI at once (crew implementers). Found with a tear model test
+// (tests/tear/backlog.tear.ts): without the lock, parallel `new` reused ids and parallel
+// `next --claim` gave one issue to two agents.
+describe('concurrent processes', () => {
+  function runAsync(args, env = {}) {
+    return new Promise((resolve) => {
+      const p = spawn(process.execPath, [CLI, ...args], { cwd: root, env: { ...process.env, BACKLOG_NOW: NOW, BACKLOG_OWNER: 'tester', ...env } });
+      let out = '';
+      let err = '';
+      p.stdout.on('data', (d) => { out += d; });
+      p.stderr.on('data', (d) => { err += d; });
+      p.on('close', (code) => resolve({ code, out, err }));
+    });
+  }
+  const issueIds = () => fs.readdirSync(path.join(root, 'backlog/issues')).map((f) => /^(ISS-\d+)/.exec(f)[1]);
+
+  test('parallel new: every issue is written once with a unique id', async () => {
+    const titles = Array.from({ length: 8 }, (_, i) => `task ${i % 4}`); // repeated titles too
+    const results = await Promise.all(titles.map((t) => runAsync(['new', t])));
+    for (const r of results) assert.equal(r.code, 0, r.err);
+    const ids = issueIds();
+    assert.equal(ids.length, titles.length, `files: ${ids.join(' ')}`);
+    assert.equal(new Set(ids).size, ids.length, `duplicate ids: ${ids.join(' ')}`);
+    ok(['check']);
+  });
+
+  test('a stale lock left by a dead process does not block the backlog', () => {
+    fs.mkdirSync(path.join(root, 'backlog'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'backlog/.lock'), '999999999\n');
+    ok(['new', 'after crash']);
+    assert.equal(fs.existsSync(path.join(root, 'backlog/.lock')), false);
+  });
+
+  test('a live lock that is never released fails with a clear message', () => {
+    fs.mkdirSync(path.join(root, 'backlog'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'backlog/.lock'), `${process.pid}\n`);
+    fails(['new', 'blocked'], 1, /backlog\/\.lock is held by another backlog process \(pid \d+\)/, { env: { BACKLOG_LOCK_WAIT_MS: '200' } });
   });
 });
