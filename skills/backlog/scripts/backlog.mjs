@@ -1067,6 +1067,14 @@ function cmdDone(ctx, args) {
     }
     verified = ctx.cfg.verify;
   }
+  // verify can take minutes: it runs outside the lock, and the write re-reads the issue inside it.
+  withLock(ctx, () => closeIssue(ctx, args, { id: issue.fm.id, unchecked, outcome, owner, skipVerify, verified }));
+}
+
+function closeIssue(ctx, args, { id, unchecked, outcome, owner, skipVerify, verified }) {
+  const store = loadIssues(ctx);
+  const issue = getIssue(ctx, store, id);
+  if (issue.fm.status === 'done') throw new UserError(`${issue.fm.id} is already done`);
   issue.body = setSection(issue.body, 'Outcome', outcome);
   if (unchecked.length) appendLog(issue, owner, `done --force with ${unchecked.length} unchecked acceptance criteria`);
   if (verified) appendLog(issue, owner, `verify passed: ${verified}`);
@@ -1377,21 +1385,21 @@ const COMMANDS = {
     run: cmdList,
   },
   show: { usage: 'show <ID> [--brief] [--json]', desc: 'print an issue; --brief = frontmatter, criteria, last 3 log lines', opts: [], flags: ['brief', 'json'], run: cmdShow },
-  set: { usage: 'set <ID> key=value [key=value...] [--owner o] [--force]', desc: 'update frontmatter with validation (tags+=x, tags-=x, depends_on=A,B)', opts: ['owner'], flags: ['force'], run: cmdSet },
-  start: { usage: 'start <ID> --owner <name> [--branch b] [--force]', desc: 'claim: status=in-progress, owner, progress file, log line', opts: ['owner', 'branch'], flags: ['force'], run: cmdStart },
-  log: { usage: 'log <ID> "<message>" [--owner name]', desc: 'append a timestamped line to ## Log', opts: ['owner'], flags: [], run: cmdLog },
-  block: { usage: 'block <ID> "<reason>" [--owner name] [--learning "<title>"]', desc: 'status=blocked and log the reason', opts: ['owner', 'learning'], flags: [], run: cmdBlock },
-  unblock: { usage: 'unblock <ID> [--force]', desc: 'blocked -> in-progress (if owner set) or todo', opts: ['owner'], flags: ['force'], run: cmdUnblock },
+  set: { usage: 'set <ID> key=value [key=value...] [--owner o] [--force]', desc: 'update frontmatter with validation (tags+=x, tags-=x, depends_on=A,B)', opts: ['owner'], flags: ['force'], run: cmdSet, locked: true },
+  start: { usage: 'start <ID> --owner <name> [--branch b] [--force]', desc: 'claim: status=in-progress, owner, progress file, log line', opts: ['owner', 'branch'], flags: ['force'], run: cmdStart, locked: true },
+  log: { usage: 'log <ID> "<message>" [--owner name]', desc: 'append a timestamped line to ## Log', opts: ['owner'], flags: [], run: cmdLog, locked: true },
+  block: { usage: 'block <ID> "<reason>" [--owner name] [--learning "<title>"]', desc: 'status=blocked and log the reason', opts: ['owner', 'learning'], flags: [], run: cmdBlock, locked: true },
+  unblock: { usage: 'unblock <ID> [--force]', desc: 'blocked -> in-progress (if owner set) or todo', opts: ['owner'], flags: ['force'], run: cmdUnblock, locked: true },
   done: { usage: 'done <ID> [--outcome "..."] [--no-verify] [--force] [--learning "<title>"] [--decision "<title>"]', desc: 'close: requires ticked criteria, a non-empty Outcome and, when backlog.json sets verify, a green verify run', opts: ['outcome', 'owner', 'learning', 'decision'], flags: ['force', 'no-verify'], run: cmdDone },
-  learn: { usage: 'learn <ID> "<title>" [--decision] [--description "..."] [--read-when "..."]', desc: 'file a docmap learning (or decision) for an issue and link it in the Log', opts: ['description', 'read-when', 'owner'], flags: ['decision'], run: cmdLearn },
+  learn: { usage: 'learn <ID> "<title>" [--decision] [--description "..."] [--read-when "..."]', desc: 'file a docmap learning (or decision) for an issue and link it in the Log', opts: ['description', 'read-when', 'owner'], flags: ['decision'], run: cmdLearn, locked: true },
   retro: { usage: 'retro [--days N] [--json [--learnings]]', desc: 'closed issues with friction and no learning yet; learnings with no enforcement check', opts: ['days'], flags: ['json', 'learnings'], run: cmdRetro },
-  cancel: { usage: 'cancel <ID> "<reason>"', desc: 'status=cancelled with a logged reason', opts: ['owner'], flags: [], run: cmdCancel },
-  next: { usage: 'next [--area a] [--owner o] [--claim] [--branch b] [--json]', desc: 'pick the best todo issue; exit 3 = nothing to do, 4 = owner is blocked', opts: ['area', 'owner', 'branch'], flags: ['claim', 'json'], run: cmdNext },
-  tick: { usage: 'tick <ID> <n|all> [n...]', desc: 'mark acceptance criteria as done (1-based)', opts: [], flags: [], run: cmdTick },
+  cancel: { usage: 'cancel <ID> "<reason>"', desc: 'status=cancelled with a logged reason', opts: ['owner'], flags: [], run: cmdCancel, locked: true },
+  next: { usage: 'next [--area a] [--owner o] [--claim] [--branch b] [--json]', desc: 'pick the best todo issue; exit 3 = nothing to do, 4 = owner is blocked', opts: ['area', 'owner', 'branch'], flags: ['claim', 'json'], run: cmdNext, locked: (args) => Boolean(args.claim) },
+  tick: { usage: 'tick <ID> <n|all> [n...]', desc: 'mark acceptance criteria as done (1-based)', opts: [], flags: [], run: cmdTick, locked: true },
   board: { usage: 'board', desc: 'status counts, in-progress, blocked, overdue, top 5 todo', opts: [], flags: [], run: cmdBoard },
   stale: { usage: 'stale', desc: 'in-progress/blocked issues not updated within staleDays', opts: [], flags: [], run: cmdStale },
-  index: { usage: 'index', desc: 'regenerate backlog/INDEX.md', opts: [], flags: [], run: cmdIndex },
-  check: { usage: 'check [--fix]', desc: 'validate every issue and the INDEX; exit 1 on errors', opts: [], flags: ['fix'], run: cmdCheck },
+  index: { usage: 'index', desc: 'regenerate backlog/INDEX.md', opts: [], flags: [], run: cmdIndex, locked: true },
+  check: { usage: 'check [--fix]', desc: 'validate every issue and the INDEX; exit 1 on errors', opts: [], flags: ['fix'], run: cmdCheck, locked: (args) => Boolean(args.fix) },
 };
 
 function parseArgs(argv, spec, cmd) {

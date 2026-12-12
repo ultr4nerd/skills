@@ -1,0 +1,9 @@
+{
+  "name": "skills-tear-models",
+  "private": true,
+  "description": "Optional tear model tests for the skills' CLIs (decision 0006). Not run by npm run verify.",
+  "type": "module",
+  "devDependencies": {
+    "@anomaly/tear": "0.3.1"
+  }
+}

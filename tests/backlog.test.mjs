@@ -784,6 +784,37 @@ describe('concurrent processes', () => {
     ok(['check']);
   });
 
+  test('parallel next --claim by different owners: each issue goes to one owner, as on disk', async () => {
+    for (let round = 0; round < 5; round++) {
+      ok(['new', `only ${round}`]);
+      const owners = ['ana', 'bo', 'cy'].map((o) => `${o}${round}`);
+      const results = await Promise.all(owners.map((o) => runAsync(['next', '--claim', '--owner', o, '--json'])));
+      const claimed = results.map((r, i) => ({ ...JSON.parse(r.out || "{}"), owner: owners[i] })).filter((r) => r.pick === 'CLAIMED');
+      assert.equal(claimed.length, 1, `round ${round}: CLAIMED by ${claimed.map((c) => c.owner).join(', ')}`);
+      assert.equal(fm(claimed[0].id, 'owner'), claimed[0].owner);
+    }
+  });
+
+  test('parallel log lines on one issue are all kept', async () => {
+    ok(['new', 'shared']);
+    await Promise.all(Array.from({ length: 6 }, (_, i) => runAsync(['log', 'ISS-1', `note ${i}`])));
+    for (let i = 0; i < 6; i++) assert.match(readIssue('ISS-0001'), new RegExp(`note ${i}`));
+  });
+
+  test('every command is either locked or known to be read-only (learning 0006)', () => {
+    const src = fs.readFileSync(CLI, 'utf8');
+    const block = src.slice(src.indexOf('const COMMANDS = {'), src.indexOf('\nfunction parseArgs'));
+    const entries = [...block.matchAll(/^  (\w+): \{([\s\S]*?)(?=^  \w+: \{|^\};)/gm)].map((m) => ({ name: m[1], locked: /\blocked: /.test(m[2]) }));
+    const READ_ONLY = ['list', 'show', 'retro', 'board', 'stale'];
+    const LOCKS_ITSELF = ['done']; // runs verify outside the lock, writes inside withLock
+    assert.ok(entries.length > 15, 'COMMANDS not parsed');
+    for (const { name, locked } of entries) {
+      if (READ_ONLY.includes(name)) assert.equal(locked, false, `${name} is listed read-only but locked`);
+      else if (LOCKS_ITSELF.includes(name)) assert.match(src, new RegExp(`function cmd${name[0].toUpperCase()}${name.slice(1)}[\\s\\S]*?withLock\\(`));
+      else assert.equal(locked, true, `${name} writes but has no locked: in COMMANDS (or add it to READ_ONLY in this test)`);
+    }
+  });
+
   test('a stale lock left by a dead process does not block the backlog', () => {
     fs.mkdirSync(path.join(root, 'backlog'), { recursive: true });
     fs.writeFileSync(path.join(root, 'backlog/.lock'), '999999999\n');
